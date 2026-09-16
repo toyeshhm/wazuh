@@ -29,7 +29,9 @@
 #include "vdOffsetStore.hpp"
 #include "wpkFetcher.hpp"
 
+#include <atomic>
 #include <functional>
+#include <optional>
 #include <string>
 #include <thread>
 #include <vector>
@@ -170,10 +172,20 @@ class ControlStream final
         /// Background thread for the current/last remote_upgrade's download+dispatch: must not
         /// run inline on the control thread, since that would stall the next Notify for the
         /// whole download (neither handlers nor dedup IPC may stall it). At most one at a time:
-        /// dispatchUpgradeTask() joins a still-running previous one before starting a new one,
-        /// since WpkFetcher/RetrySender are not safe for concurrent reentrant calls on the same
-        /// instance. See joinUpgradeWork() for shutdown ordering.
+        /// a remote_upgrade task_id arriving while the previous thread is still busy is stashed in
+        /// m_pendingUpgradeTask instead of joined inline -- WpkFetcher/RetrySender are
+        /// not safe for concurrent reentrant calls on the same instance, but blocking the control
+        /// thread on that join would stall keepalive/task-collection/config_hash for as long as the
+        /// in-flight download's retry wait takes. See joinUpgradeWork() for shutdown ordering.
         std::thread m_upgradeThread;
+        /// Set true immediately before m_upgradeThread is spawned, false as the last statement on
+        /// every exit path of its lambda. Lets dispatchUpgradeTask() tell "still running" apart
+        /// from "finished, join is now instant" without blocking to find out.
+        std::atomic<bool> m_upgradeThreadBusy {false};
+        /// A remote_upgrade task that arrived while m_upgradeThread was still busy. Its task_id is
+        /// already durably recorded by the time it gets here, so it must not be dropped -- it is
+        /// dispatched on the next Notify that finds the thread free, not lost.
+        std::optional<NotifyTask> m_pendingUpgradeTask;
 
         /// Consecutive undeliverable /control outcomes (see blocksDelivery).
         uint32_t m_undeliverableStreak {0};

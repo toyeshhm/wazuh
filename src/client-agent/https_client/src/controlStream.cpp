@@ -696,6 +696,15 @@ void ControlStream::dispatchPlannedTasks(std::vector<NotifyTask> batch, Waiter& 
 
         m_sink.onTask(task.id, task.type, task.payloadJson);
     }
+
+    // A remote_upgrade stashed by an earlier Notify (dispatchUpgradeTask() found the thread
+    // still busy) gets its turn as soon as some later Notify finds it free.
+    if (m_pendingUpgradeTask && !m_upgradeThreadBusy.load(std::memory_order_acquire))
+    {
+        NotifyTask pending = std::move(*m_pendingUpgradeTask);
+        m_pendingUpgradeTask.reset();
+        dispatchUpgradeTask(pending, waiter);
+    }
 }
 
 void ControlStream::dispatchUpgradeTask(const NotifyTask& task, Waiter& waiter)
@@ -726,18 +735,33 @@ void ControlStream::dispatchUpgradeTask(const NotifyTask& task, Waiter& waiter)
     // IPC may stall the next Notify -- move the download and dispatch onto their own worker
     // thread, mirroring the existing C-side bridge_upgrade_thread/bridge_control_task_thread
     // idiom. At most one such thread runs at a time: WpkFetcher/RetrySender keep their own
-    // retry/backoff state and are not safe to call reentrantly from two threads at once, so a
-    // still-running previous upgrade thread is joined first -- rare (two different
-    // remote_upgrade task_ids back to back), and this still processes the new task rather
-    // than silently skipping it (its task_id is already durably recorded by this point;
-    // skipping it here would lose it for good). waiter is m_controlWaiter, safe to capture by
+    // retry/backoff state and are not safe to call reentrantly from two threads at once. A
+    // still-running previous upgrade thread is NOT joined inline here -- WpkFetcher can wait
+    // out a shed /download's Retry-After between its own attempts, and joining would stall this
+    // thread, the control loop's own, for that whole wait. Instead, a task_id that
+    // arrives while the thread is still busy is stashed in m_pendingUpgradeTask and dispatched
+    // from the next Notify that finds the thread free -- never silently dropped, since it is
+    // already durably recorded by this point. waiter is m_controlWaiter, safe to capture by
     // reference: HttpsClientFacade::stop() joins this thread (see joinUpgradeWork()) before it
     // destroys m_controlWaiter.
     if (m_upgradeThread.joinable())
     {
-        m_upgradeThread.join();
+        if (m_upgradeThreadBusy.load(std::memory_order_acquire))
+        {
+            if (m_pendingUpgradeTask)
+            {
+                LOGFN_WARN(m_logFn, "remote_upgrade task %s arrived while a previous upgrade was "
+                           "still pending dispatch; %s is superseded and will not run.",
+                           task.id.c_str(), m_pendingUpgradeTask->id.c_str());
+            }
+            m_pendingUpgradeTask = task;
+            return;
+        }
+
+        m_upgradeThread.join(); // Already finished: instant.
     }
 
+    m_upgradeThreadBusy.store(true, std::memory_order_release);
     m_upgradeThread = std::thread(
                           [this, taskId = task.id, taskType = task.type, wpkFile, wpkSha1, installer, &waiter]()
     {
@@ -747,10 +771,12 @@ void ControlStream::dispatchUpgradeTask(const NotifyTask& task, Waiter& waiter)
         {
             // Already logged by the fetcher (download failure or sha1 mismatch).
             m_sink.onTaskFailed(taskId, taskType, "WPK download or sha1 verification failed");
+            m_upgradeThreadBusy.store(false, std::memory_order_release);
             return;
         }
 
         m_sink.onUpgradeReady(taskId, wpkFile, std::move(file), installer);
+        m_upgradeThreadBusy.store(false, std::memory_order_release);
     });
 }
 

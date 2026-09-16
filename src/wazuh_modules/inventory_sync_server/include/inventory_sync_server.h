@@ -186,6 +186,16 @@ extern "C"
         int vd_scan_queue_slots;         ///< Short admission queue of the scan lane; full -> 503
                                          ///< "scan capacity exhausted". Range 0..256.
                                          ///< <=0 -> 2x vd_workers.
+        bool vd_configured_enabled;      ///< Whether `<vulnerability-detection>` is present and
+                                         ///< enabled in THIS node's own configuration -- read
+                                         ///< directly from the vulnerability_scanner wmodule's
+                                         ///< parsed config, which wm_config() populates before any
+                                         ///< module thread runs, so it is available before that
+                                         ///< module's own start() begins. Lets the scan lane defer
+                                         ///< (retryable 503) a session that arrives in the narrow
+                                         ///< window before the scanner's start() has run, instead
+                                         ///< of treating "hasn't started yet" the same as "will
+                                         ///< never run here".
 
         /* ---- SYNC indexer connector (IndexerConnectorSync) tuning. Overlaid onto the <indexer>
          *      block below by buildSyncConnectorConfig() before construction. This is the same
