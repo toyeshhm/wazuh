@@ -38,9 +38,11 @@ type Counters struct {
 	// invalidates the run (a 200 without the agent record, an unexpected status).
 	EnrollHTTPSSent, EnrollHTTPS200, EnrollHTTPS401, EnrollHTTPS403, EnrollHTTPS409, EnrollHTTPSOther uint64
 
-	// RetriesFeed counts feed-not-ready (503+Retry-After) re-sends; Retries503
-	// counts bare-503 (backpressure) re-sends; RetriesExhausted counts sessions
-	// whose retry budget ran out while the server was still answering 503.
+	// RetriesFeed counts feed-not-ready re-sends; Retries503 counts backpressure
+	// re-sends. Every shed 503 now carries a Retry-After, so the two are told
+	// apart by the response body (only the feed gate names itself there), not
+	// by the header's presence -- RetriesExhausted counts sessions whose retry
+	// budget ran out while the server was still answering 503.
 	RetriesFeed, Retries503, RetriesExhausted, TransportErrors uint64
 	BytesSent, DocumentsSent                                   uint64
 

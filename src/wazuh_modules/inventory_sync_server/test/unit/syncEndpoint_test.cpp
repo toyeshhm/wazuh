@@ -23,6 +23,7 @@
 #include <memory>
 #include <optional>
 #include <string>
+#include <string_view>
 #include <thread>
 #include <vector>
 
@@ -33,6 +34,8 @@ using wazuh::uds_http::HttpRequest;
 using wazuh::uds_http::HttpResponse;
 using wazuh::uds_http::IHttpResponder;
 using wazuh::uds_http::Method;
+
+using invsync::test::retryAfter;
 
 namespace
 {
@@ -211,16 +214,10 @@ TEST(SyncEndpointTest, AVDSessionWhileTheFeedIsNotReadyGets503WithRetryAfter)
     EXPECT_EQ(503, responder->captured->status);
     EXPECT_NE(std::string::npos, responder->captured->body.find("vulnerability feed not ready"));
 
-    bool hasRetryAfter {false};
-    for (const auto& [name, value] : responder->captured->headers)
-    {
-        if (name == "Retry-After")
-        {
-            hasRetryAfter = true;
-            EXPECT_EQ("120", value) << "the configured Retry-After must reach the wire";
-        }
-    }
-    EXPECT_TRUE(hasRetryAfter);
+    EXPECT_EQ(retryAfter(*responder->captured), std::optional<std::string> {"120"})
+        << "the configured Retry-After must reach the wire";
+    static_assert(std::string_view {wazuh::uds_http::SHED_RETRY_AFTER_SECONDS} != std::string_view {"120"},
+                  "this case must keep proving the CONFIGURED feed value survives, not the generic shed one");
     EXPECT_TRUE(fixture.events->syncOps().empty()) << "a rejected VD session must not touch the indexer";
 }
 
@@ -279,6 +276,10 @@ TEST(SyncEndpointTest, AVDSessionAgainstAFullLaneGets503ScanCapacity)
     ASSERT_TRUE(rejected->captured.has_value());
     EXPECT_EQ(503, rejected->captured->status);
     EXPECT_NE(std::string::npos, rejected->captured->body.find("scan capacity exhausted"));
+    // The feed IS ready here -- it is the scan queue that is full -- so this must NOT reuse the
+    // feed's (much longer, configurable) Retry-After: the agent should come back on the ordinary
+    // shed cadence, not wait out a feed download that is not happening.
+    EXPECT_EQ(retryAfter(*rejected->captured), std::optional<std::string> {wazuh::uds_http::SHED_RETRY_AFTER_SECONDS});
 
     fixture.events->openScanGate();
     EXPECT_EQ(200, first->await().status);
@@ -377,6 +378,8 @@ TEST(SyncEndpointTest, AnUnavailableIndexerShedsAtAdmission)
 
     ASSERT_TRUE(responder->captured.has_value());
     EXPECT_EQ(503, responder->captured->status);
+    // #38880: remoted relays this verbatim, so the agent can tell a shed apart from a dead link.
+    EXPECT_EQ(retryAfter(*responder->captured), std::optional<std::string> {wazuh::uds_http::SHED_RETRY_AFTER_SECONDS});
 }
 
 TEST(SyncEndpointTest, AnExpiredPipelineIs503)
@@ -407,6 +410,7 @@ TEST(SyncEndpointTest, AFullPipelineQueueIs503)
 
     ASSERT_TRUE(responder->captured.has_value());
     EXPECT_EQ(503, responder->captured->status);
+    EXPECT_EQ(retryAfter(*responder->captured), std::optional<std::string> {wazuh::uds_http::SHED_RETRY_AFTER_SECONDS});
 }
 
 TEST(SyncEndpointTest, AValidSessionIsDeferredAndAnsweredByTheWorkerExactlyOnce)
