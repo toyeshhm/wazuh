@@ -265,6 +265,11 @@ case "$1" in
         fi
     done
 
+    # Apply the API port reservation shipped in /usr/lib/sysctl.d.
+    if command -v sysctl > /dev/null 2>&1; then
+        sysctl --system > /dev/null 2>&1 || true
+    fi
+
     # Remove old service file /etc/systemd/system/wazuh-manager.service if present
     if [ -f /etc/systemd/system/wazuh-manager.service ]; then
         rm -f /etc/systemd/system/wazuh-manager.service
