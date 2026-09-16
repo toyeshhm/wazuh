@@ -260,6 +260,32 @@ async def test_collect_agents_wdb_failure_is_local(mock_get_wdb_http_client):
     task.logger.exception.assert_called_once()
 
 
+@pytest.mark.asyncio
+@patch("wazuh.core.indexer.metrics_snapshot.get_wdb_http_client")
+async def test_collect_agents_normalization_failure_is_local(mock_get_wdb_http_client):
+    """A raw row that blows up _normalize_agent_doc() (not just the wazuh-db call
+    itself) must also yield an empty list and log locally, instead of propagating
+    out of _collect_and_index()'s asyncio.gather() and skipping comms and
+    normalization collection too."""
+    mock_server = _make_server(node_name="node01")
+    mock_wdb_client = AsyncMock()
+    # dateAdd as a non-digit, non-datetime value: _to_iso() falls through to
+    # str(value), so this alone would not raise. Force the failure directly in the
+    # normalization loop instead, where a bad row realistically would.
+    mock_wdb_client.get_all_agents.return_value = [{"id": "001"}]
+    mock_get_wdb_http_client.return_value.__aenter__.return_value = mock_wdb_client
+
+    task = MetricsSnapshotTasks(server=mock_server, cluster_items=CLUSTER_ITEMS)
+
+    with patch.object(
+        task, "_normalize_agent_doc", side_effect=RuntimeError("malformed agent row")
+    ):
+        result = await task._collect_agents("2026-03-13T10:00:00Z")
+
+    assert result == []
+    task.logger.exception.assert_called_once()
+
+
 # ---------------------------------------------------------------------------
 # _collect_comms_all_nodes
 # ---------------------------------------------------------------------------
