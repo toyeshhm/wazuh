@@ -741,6 +741,7 @@ stages:
       status_code: 400
       json:
         title: Bad Request
+        detail: !re_search "is too long"
 
     # POST /agents/enrollment-tokens
   - name: Try to mint a token with an address longer than the schema allows
