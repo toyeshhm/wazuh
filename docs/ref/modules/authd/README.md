@@ -292,6 +292,11 @@ numeric range — none of them can mean the caller did anything wrong (an intern
 malformed request the framework itself built, or a transport failure), so they surface as a `500`
 instead of a misleading `400`.
 
+**There is no `GET /agents/enrollment-tokens/{token_id}`.** The listing is the only read path:
+`GET /agents/enrollment-tokens?q=id=<id>` answers the usual `affected_items` envelope, and an
+unknown id comes back as an empty list, not a `404`. `token_get` was folded into `token_list` and
+never implemented as its own verb.
+
 The agent presents the token as a `wazuh-enroll+jwt` bearer whose `kid` is the token id, signed with
 the key HKDF-SHA256 derives from the secret (label `WAZUH-ENROLL-TOKEN-KEY`). remoted verifies it
 against its read-only replica of the store and forwards `add` with `token_id`; authd re-checks the
