@@ -6,9 +6,12 @@ import json
 import logging
 import os
 import re
+import secrets
+import string
 from datetime import datetime
 from enum import IntEnum
 from shutil import chown
+from stat import S_IWGRP, S_IWOTH
 from time import time
 from typing import Union
 
@@ -44,7 +47,126 @@ _DUMMY_HASH = generate_password_hash("wazuh-dummy-constant-never-matches-any-rea
 # Start a session and set the default security elements
 DB_FILE = os.path.join(SECURITY_PATH, "rbac.db")
 DB_FILE_TMP = f"{DB_FILE}.tmp"
+DEFAULT_PASSWORDS_FILE = os.path.join(SECURITY_PATH, "wazuh-api-passwords.txt")
+PRESEEDED_PASSWORDS_FILE = os.path.join(SECURITY_PATH, "wazuh-preseeded-passwords.json")
+# Records that a password was generated here at least once. The disclosure file cannot: it is meant to be
+# deleted once read.
+GENERATED_MARKER_FILE = os.path.join(SECURITY_PATH, ".wazuh-api-passwords-generated")
 CURRENT_ORM_VERSION = 1
+
+# Minimum twelve characters, at least one uppercase letter, one lowercase letter, one number and one special character.
+# `\Z` rather than `$`, which would also match before a trailing newline.
+USER_PASSWORD_MIN_LENGTH = 12
+USER_PASSWORD_MAX_LENGTH = 64
+USER_PASSWORD_POLICY = re.compile(r'^(?=.*[a-z])(?=.*[A-Z])(?=.*\d)(?=.*[^A-Za-z0-9]).{12,}\Z')
+
+# Punctuation restricted to characters that are inert in a YAML scalar, a JSON string, a shell word and a
+# `sed` replacement, and an alphanumeric first character for the indicators that are only special in leading
+# position. Costs 12 bits against full printable ASCII; 24 characters still give 145.
+_PASSWORD_ALPHANUMERIC = string.ascii_lowercase + string.ascii_uppercase + string.digits
+_PASSWORD_PUNCTUATION = '-_.+='  # nosec B105 - an alphabet to draw from, not a password
+_PASSWORD_CHARS = _PASSWORD_ALPHANUMERIC + _PASSWORD_PUNCTUATION
+_GENERATED_PASSWORD_LENGTH = 24
+
+
+def generate_default_password(length: int = _GENERATED_PASSWORD_LENGTH) -> str:
+    """Generate a random password that always satisfies USER_PASSWORD_POLICY.
+
+    Drawn uniformly and redrawn whole until it satisfies the policy, so the result is uniform over the
+    compliant subset and its entropy is exactly that of the alphabet. The loop is unbounded on purpose:
+    acceptance is 81% at the default length, 48% at the minimum.
+
+    Parameters
+    ----------
+    length : int
+        Length of the generated password.
+
+    Raises
+    ------
+    ValueError
+        If `length` is outside the range the password policy accepts.
+
+    Returns
+    -------
+    str
+        Randomly generated password.
+    """
+    if not USER_PASSWORD_MIN_LENGTH <= length <= USER_PASSWORD_MAX_LENGTH:
+        raise ValueError(f"length must be between {USER_PASSWORD_MIN_LENGTH} and {USER_PASSWORD_MAX_LENGTH}")
+
+    while True:
+        password = secrets.choice(_PASSWORD_ALPHANUMERIC) + \
+                   ''.join(secrets.choice(_PASSWORD_CHARS) for _ in range(length - 1))
+        if USER_PASSWORD_POLICY.match(password):
+            return password
+
+
+def _preseed_source_is_trusted(fileno: int) -> bool:
+    """Check that an already-open pre-seed file could only have been written by root or the Wazuh user.
+
+    The file decides the administrator password of a fresh installation and lives in a group-writable
+    directory, so it is stat'd through the descriptor that will be read: checking the path first would leave
+    a window to swap it. An untrusted file falls back to a generated password.
+
+    Parameters
+    ----------
+    fileno : int
+        Descriptor of the open pre-seed file.
+
+    Returns
+    -------
+    bool
+        True when the contents may be used, False otherwise.
+    """
+    stat = os.fstat(fileno)
+
+    if stat.st_uid not in (0, wazuh_uid()):
+        logger.warning(f"Ignoring '{PRESEEDED_PASSWORDS_FILE}': it is not owned by root or by the Wazuh user")
+        return False
+
+    if stat.st_mode & (S_IWGRP | S_IWOTH):
+        logger.warning(f"Ignoring '{PRESEEDED_PASSWORDS_FILE}': it is writable by its group or by others")
+        return False
+
+    return True
+
+
+def _load_preseeded_passwords() -> dict:
+    """Read pre-provisioned passwords for the default users, if any.
+
+    Lets automated installers (installation assistant, containers, CI) provision known credentials
+    non-interactively instead of getting a randomly generated one. A missing or invalid file is not
+    an installation error: every entry falls back to a generated password.
+
+    Returns
+    -------
+    dict
+        Username to password mapping. Entries that are not a compliant password are dropped.
+    """
+    try:
+        with open(PRESEEDED_PASSWORDS_FILE) as f:
+            if not _preseed_source_is_trusted(f.fileno()):
+                return {}
+            preseeded = json.load(f)
+    # ValueError, not json.JSONDecodeError: a non-UTF-8 file raises UnicodeDecodeError, which is the former
+    # but not the latter, and would otherwise stop the API from starting.
+    except (OSError, ValueError):
+        return {}
+
+    if not isinstance(preseeded, dict):
+        return {}
+
+    valid = {}
+    for username, password in preseeded.items():
+        # Length too: `wazuh.security` enforces it separately from the pattern (error 5009).
+        if isinstance(password, str) and USER_PASSWORD_MIN_LENGTH <= len(password) <= USER_PASSWORD_MAX_LENGTH \
+                and USER_PASSWORD_POLICY.match(password):
+            valid[username] = password
+        else:
+            logger.warning(f"Ignoring pre-seeded password for '{username}': it does not satisfy the API "
+                           f"password policy")
+
+    return valid
 _new_columns = {}
 _engine = create_engine(f"sqlite:///{DB_FILE}", pool_size=10, echo=False)
 _Base = declarative_base()
@@ -2080,21 +2202,35 @@ class DatabaseManager:
         """
         return str(self.sessions[database].execute(text("pragma user_version")).first()[0])
 
-    def insert_default_resources(self, database: str):
+    def insert_default_resources(self, database: str) -> dict:
         """Insert default security resources into the given database.
 
         Parameters
         ----------
         database : str
             Name of the stored database.
+
+        Returns
+        -------
+        dict
+            Username to plaintext password mapping for the default users whose password was
+            randomly generated (pre-seeded users are not included, their password is already
+            known to whoever provisioned it).
         """
+        generated_passwords = {}
+
         # Create default users if they don't exist yet
         with open(os.path.join(DEFAULT_RBAC_RESOURCES, "users.yaml"), 'r') as stream:
             default_users = yaml.safe_load(stream)
+            preseeded_passwords = _load_preseeded_passwords()
 
             with AuthenticationManager(self.sessions[database]) as auth:
                 for d_username, payload in default_users[next(iter(default_users))].items():
-                    auth.add_user(username=d_username, password=payload['password'], check_default=False)
+                    password = preseeded_passwords.get(d_username)
+                    if password is None:
+                        password = generate_default_password()
+                        generated_passwords[d_username] = password
+                    auth.add_user(username=d_username, password=password, check_default=False)
                     auth.edit_run_as(user_id=auth.get_user(username=d_username)['id'],
                                      allow_run_as=payload['allow_run_as'])
 
@@ -2152,6 +2288,8 @@ class DatabaseManager:
                     for d_rule_name in payload['rule_ids']:
                         rrum.add_rule_to_role(role_id=rm.get_role(name=d_role_name)['id'],
                                               rule_id=rum.get_rule_by_name(d_rule_name)['id'], force_admin=True)
+
+        return generated_passwords
 
     @staticmethod
     def get_table(session: Session, table: callable):
@@ -2458,7 +2596,31 @@ class DatabaseManager:
         self.sessions[database].execute(text(f'pragma user_version={version}'))
 
 
-def check_database_integrity():
+def _generated_passwords_still_in_use(database: str, candidates: dict) -> dict:
+    """Filter a generated password mapping down to the entries that are actually in effect.
+
+    Parameters
+    ----------
+    database : str
+        Name of the stored database to check against.
+    candidates : dict
+        Username to plaintext password mapping to test.
+
+    Returns
+    -------
+    dict
+        The subset of `candidates` whose password still authenticates, so the caller has to disclose it.
+        Empty when every one of them was overwritten, which is the normal outcome of a migration.
+    """
+    if not candidates:
+        return {}
+
+    with AuthenticationManager(db_manager.sessions[database]) as auth:
+        return {username: password for username, password in candidates.items()
+                if auth.check_user(username, password)}
+
+
+def check_database_integrity() -> dict:
     """Check RBAC database integrity.
     If the database does not exist, it must be created properly.
     If the database exists, the RBAC DB migration process is applied.
@@ -2469,7 +2631,15 @@ def check_database_integrity():
         Error when trying to retrieve the current RBAC database version.
     Exception
         Generic error during the database migration process.
+
+    Returns
+    -------
+    dict
+        Username to plaintext password mapping for the default users whose password was randomly
+        generated on a fresh install. Empty when the database already existed: a migration
+        preserves the current password of the default users instead of regenerating it.
     """
+    generated_passwords = {}
 
     def _set_permissions_and_ownership(database: str):
         """Set Wazuh ownership and permissions.
@@ -2505,7 +2675,8 @@ def check_database_integrity():
                 db_manager.connect(DB_FILE_TMP)
                 db_manager.create_database(DB_FILE_TMP)
                 _set_permissions_and_ownership(DB_FILE_TMP)
-                db_manager.insert_default_resources(DB_FILE_TMP)
+                # Normally discarded: migrate_data() below restores the real preexisting password.
+                tmp_generated = db_manager.insert_default_resources(DB_FILE_TMP)
 
                 # Migrate data from old database
                 db_manager.migrate_data(source=DB_FILE, target=DB_FILE_TMP, from_id=WAZUH_USER_ID,
@@ -2513,6 +2684,13 @@ def check_database_integrity():
                 db_manager.migrate_data(source=DB_FILE, target=DB_FILE_TMP, from_id=CLOUD_RESERVED_RANGE,
                                         to_id=MAX_ID_RESERVED)
                 db_manager.migrate_data(source=DB_FILE, target=DB_FILE_TMP, from_id=MAX_ID_RESERVED + 1)
+
+                # `get_data` answers an unreadable source with an empty list, not an error, so a corrupt
+                # `rbac.db` gets here having restored nothing and the generated password survives unnoticed.
+                generated_passwords = _generated_passwords_still_in_use(DB_FILE_TMP, tmp_generated)
+                if generated_passwords:
+                    logger.warning(f"The previous {DB_FILE} held no usable default users, so their password "
+                                   f"could not be preserved and has been regenerated")
 
                 # Apply changes and replace database
                 db_manager.set_database_version(DB_FILE_TMP, expected_version)
@@ -2528,7 +2706,9 @@ def check_database_integrity():
             db_manager.connect(DB_FILE)
             db_manager.create_database(DB_FILE)
             _set_permissions_and_ownership(DB_FILE)
-            db_manager.insert_default_resources(DB_FILE)
+            # `add_user` reports a failed insert by returning False, so never disclose without checking.
+            generated_passwords = _generated_passwords_still_in_use(
+                DB_FILE, db_manager.insert_default_resources(DB_FILE))
             db_manager.set_database_version(DB_FILE, CURRENT_ORM_VERSION)
             db_manager.close_sessions()
             logger.info(f"{DB_FILE} database created successfully")
@@ -2546,6 +2726,8 @@ def check_database_integrity():
     finally:
         # Remove tmp database if present
         os.path.exists(DB_FILE_TMP) and os.remove(DB_FILE_TMP)
+
+    return generated_passwords
 
 
 db_manager = DatabaseManager()

@@ -5,6 +5,7 @@
 import json
 import os
 import re
+import string
 from importlib import reload
 from unittest.mock import patch, call, MagicMock
 
@@ -660,6 +661,162 @@ def test_databasemanager_insert_default_resources(fresh_in_memory_db):
                == len(default_rules[next(iter(default_rules))])
 
 
+def test_databasemanager_insert_default_resources_generates_passwords(fresh_in_memory_db):
+    """Default users get a random, policy-compliant password when none is pre-seeded."""
+    generated = fresh_in_memory_db.db_manager.insert_default_resources(in_memory_db_path)
+
+    assert set(generated) == {"wazuh", "wazuh-wui"}
+    assert generated["wazuh"] != generated["wazuh-wui"]
+    for password in generated.values():
+        assert fresh_in_memory_db.USER_PASSWORD_POLICY.match(password)
+
+    with fresh_in_memory_db.AuthenticationManager(
+            fresh_in_memory_db.db_manager.sessions[in_memory_db_path]) as auth:
+        for username, password in generated.items():
+            assert auth.check_user(username, password)
+
+
+def test_databasemanager_insert_default_resources_preseeded(fresh_in_memory_db, tmp_path):
+    """A pre-seeded, policy-compliant password is used instead of a generated one."""
+    preseed_file = tmp_path / "wazuh-preseeded-passwords.json"
+    preseed_file.write_text(json.dumps({"wazuh": "Pr3seeded-Passw0rd!"}))
+    preseed_file.chmod(0o600)
+
+    with patch("wazuh.rbac.orm.PRESEEDED_PASSWORDS_FILE", new=str(preseed_file)), \
+            patch("wazuh.rbac.orm.wazuh_uid", return_value=os.getuid()):
+        generated = fresh_in_memory_db.db_manager.insert_default_resources(in_memory_db_path)
+
+    # The pre-seeded user must not be reported as generated: its password is already known to
+    # whoever provisioned it.
+    assert "wazuh" not in generated
+    assert "wazuh-wui" in generated
+
+    with fresh_in_memory_db.AuthenticationManager(
+            fresh_in_memory_db.db_manager.sessions[in_memory_db_path]) as auth:
+        assert auth.check_user("wazuh", "Pr3seeded-Passw0rd!")
+
+
+def test_databasemanager_insert_default_resources_preseeded_invalid(fresh_in_memory_db, tmp_path):
+    """A pre-seeded password that violates the API password policy is ignored, generation applies."""
+    preseed_file = tmp_path / "wazuh-preseeded-passwords.json"
+    preseed_file.write_text(json.dumps({"wazuh": "too-short"}))
+    preseed_file.chmod(0o600)
+
+    with patch("wazuh.rbac.orm.PRESEEDED_PASSWORDS_FILE", new=str(preseed_file)), \
+            patch("wazuh.rbac.orm.wazuh_uid", return_value=os.getuid()):
+        generated = fresh_in_memory_db.db_manager.insert_default_resources(in_memory_db_path)
+
+    assert "wazuh" in generated
+    assert fresh_in_memory_db.USER_PASSWORD_POLICY.match(generated["wazuh"])
+
+
+@pytest.mark.parametrize("content", [None, "not json", "[]", '{"wazuh": 123}'])
+def test_load_preseeded_passwords_invalid(fresh_in_memory_db, tmp_path, content):
+    """A missing, malformed, or non-dict pre-seed file never raises: it resolves to no passwords."""
+    preseed_file = tmp_path / "wazuh-preseeded-passwords.json"
+    if content is not None:
+        preseed_file.write_text(content)
+        preseed_file.chmod(0o600)
+
+    with patch("wazuh.rbac.orm.PRESEEDED_PASSWORDS_FILE", new=str(preseed_file)), \
+            patch("wazuh.rbac.orm.wazuh_uid", return_value=os.getuid()):
+        assert fresh_in_memory_db._load_preseeded_passwords() == {}
+
+
+def test_load_preseeded_passwords_untrusted_owner(fresh_in_memory_db, tmp_path):
+    """A pre-seed file owned by somebody other than root or the Wazuh user is ignored.
+
+    It decides the administrator password of a fresh installation and lives in a group-writable directory.
+    """
+    preseed_file = tmp_path / "wazuh-preseeded-passwords.json"
+    preseed_file.write_text(json.dumps({"wazuh": "Pr3seeded-Passw0rd!"}))
+    preseed_file.chmod(0o600)
+
+    # Any uid that is neither 0 nor the file's real owner stands in for "written by somebody else"
+    with patch("wazuh.rbac.orm.PRESEEDED_PASSWORDS_FILE", new=str(preseed_file)), \
+            patch("wazuh.rbac.orm.wazuh_uid", return_value=os.getuid() + 1):
+        assert fresh_in_memory_db._load_preseeded_passwords() == {}
+
+
+@pytest.mark.parametrize("mode", [0o620, 0o602, 0o666])
+def test_load_preseeded_passwords_untrusted_mode(fresh_in_memory_db, tmp_path, mode):
+    """A pre-seed file writable by its group or by others is ignored, whoever owns it."""
+    preseed_file = tmp_path / "wazuh-preseeded-passwords.json"
+    preseed_file.write_text(json.dumps({"wazuh": "Pr3seeded-Passw0rd!"}))
+    preseed_file.chmod(mode)
+
+    with patch("wazuh.rbac.orm.PRESEEDED_PASSWORDS_FILE", new=str(preseed_file)), \
+            patch("wazuh.rbac.orm.wazuh_uid", return_value=os.getuid()):
+        assert fresh_in_memory_db._load_preseeded_passwords() == {}
+
+
+def test_load_preseeded_passwords_not_utf8(fresh_in_memory_db, tmp_path):
+    """A non-UTF-8 pre-seed file resolves to no passwords instead of stopping the API.
+
+    UnicodeDecodeError is a ValueError but not a JSONDecodeError, so catching the latter alone let it
+    escape as far as APIError 2012.
+    """
+    preseed_file = tmp_path / "wazuh-preseeded-passwords.json"
+    preseed_file.write_bytes(b'\xff\xfe{\x00"\x00w\x00"\x00:\x001\x00}\x00')
+    preseed_file.chmod(0o600)
+
+    with patch("wazuh.rbac.orm.PRESEEDED_PASSWORDS_FILE", new=str(preseed_file)), \
+            patch("wazuh.rbac.orm.wazuh_uid", return_value=os.getuid()):
+        assert fresh_in_memory_db._load_preseeded_passwords() == {}
+
+
+def test_generate_default_password(fresh_in_memory_db):
+    """`generate_default_password` always satisfies the API password policy, with no collisions."""
+    passwords = {fresh_in_memory_db.generate_default_password() for _ in range(1000)}
+
+    assert len(passwords) == 1000
+    for password in passwords:
+        assert fresh_in_memory_db.USER_PASSWORD_POLICY.match(password)
+        assert fresh_in_memory_db.USER_PASSWORD_MIN_LENGTH <= len(password) \
+               <= fresh_in_memory_db.USER_PASSWORD_MAX_LENGTH
+
+
+def test_generate_default_password_min_length(fresh_in_memory_db):
+    """The policy still holds at the minimum allowed length, where rejection sampling retries most often."""
+    for _ in range(100):
+        password = fresh_in_memory_db.generate_default_password(length=fresh_in_memory_db.USER_PASSWORD_MIN_LENGTH)
+
+        assert len(password) == fresh_in_memory_db.USER_PASSWORD_MIN_LENGTH
+        assert fresh_in_memory_db.USER_PASSWORD_POLICY.match(password)
+
+
+def test_generate_default_password_alphabet(fresh_in_memory_db):
+    """Generated passwords never leave the quoting-safe alphabet.
+
+    A character that is special in a YAML scalar, a shell word or a `sed` replacement is a provisioning
+    failure, not a stronger password. Nothing else pins this.
+    """
+    expected = set(string.ascii_lowercase + string.ascii_uppercase + string.digits + '-_.+=')
+
+    for _ in range(1000):
+        password = fresh_in_memory_db.generate_default_password()
+
+        assert set(password) <= expected, f"unexpected character in {password!r}"
+
+
+def test_generate_default_password_starts_alphanumeric(fresh_in_memory_db):
+    """The first character is never punctuation: several YAML indicators are only special in that position."""
+    for _ in range(1000):
+        assert fresh_in_memory_db.generate_default_password()[0].isalnum()
+
+
+def test_generate_default_password_default_length(fresh_in_memory_db):
+    """The default length is the one the entropy figure in the design notes is computed from."""
+    assert len(fresh_in_memory_db.generate_default_password()) == 24
+
+
+@pytest.mark.parametrize("length", [1, 1000])
+def test_generate_default_password_invalid_length(fresh_in_memory_db, length):
+    """An out-of-bounds length is rejected."""
+    with pytest.raises(ValueError):
+        fresh_in_memory_db.generate_default_password(length=length)
+
+
 def test_databasemanager_get_table(fresh_in_memory_db):
     """Test `get_table` method for class `DatabaseManager`."""
     class EnhancedUser(fresh_in_memory_db.User):
@@ -745,6 +902,44 @@ def test_check_database_integrity(chmod_mock, chown_mock, remove_mock, safe_move
             call.close_sessions()
         ], any_order=True)
 
+
+@patch("wazuh.rbac.orm.safe_move")
+@patch("wazuh.rbac.orm.os.remove")
+@patch("wazuh.rbac.orm.chown")
+@patch("wazuh.rbac.orm.os.chmod")
+def test_check_database_integrity_generated_passwords(chmod_mock, chown_mock, remove_mock, safe_move_mock,
+                                                       fresh_in_memory_db):
+    """Only the passwords that ended up in effect are returned for disclosure.
+
+    With a simulated `db_manager` there is no database to ask, so each branch is given the answer it
+    would really produce.
+    """
+    db_mock = MagicMock()
+    db_mock.insert_default_resources.return_value = {"wazuh": "generated-password", "wazuh-wui": "another-one"}
+
+    with patch("wazuh.rbac.orm.db_manager", new=db_mock):
+        # Migration: `migrate_data` restores the preexisting password, so none of the generated survives.
+        with patch("wazuh.rbac.orm.os.path.exists", return_value=True), \
+                patch("wazuh.rbac.orm.CURRENT_ORM_VERSION", new=99999), \
+                patch("wazuh.rbac.orm._generated_passwords_still_in_use", return_value={}):
+            assert fresh_in_memory_db.check_database_integrity() == {}
+
+        # An unreadable source leaves the generated ones in place instead, and they must be disclosed
+        with patch("wazuh.rbac.orm.os.path.exists", return_value=True), \
+                patch("wazuh.rbac.orm.CURRENT_ORM_VERSION", new=99999), \
+                patch("wazuh.rbac.orm._generated_passwords_still_in_use",
+                      side_effect=lambda _db, passwords: passwords):
+            assert fresh_in_memory_db.check_database_integrity() == {
+                "wazuh": "generated-password", "wazuh-wui": "another-one"
+            }
+
+        # DB does not exist: a fresh install discloses what was actually generated
+        with patch("wazuh.rbac.orm.os.path.exists", return_value=False), \
+                patch("wazuh.rbac.orm._generated_passwords_still_in_use",
+                      side_effect=lambda _db, passwords: passwords):
+            assert fresh_in_memory_db.check_database_integrity() == {
+                "wazuh": "generated-password", "wazuh-wui": "another-one"
+            }
 
 @pytest.mark.parametrize("exception", [ValueError, Exception])
 @patch("wazuh.rbac.orm.DatabaseManager.close_sessions")
