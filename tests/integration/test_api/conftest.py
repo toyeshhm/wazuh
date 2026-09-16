@@ -24,6 +24,12 @@ from wazuh_testing.modules.api.patterns import API_STARTED_MSG
 from wazuh_testing.tools.monitors import file_monitor
 from wazuh_testing.utils.callbacks import generate_callback
 
+# apid's own message (api/scripts/wazuh_manager_apid.py::_bind_listening_sockets /
+# ::start) when every configured host was skipped as unavailable, e.g. an address not
+# assigned to any interface on this machine. Not part of the shared wazuh_testing patterns
+# module (a separate package) since it's specific to this one test's own expectations.
+API_BIND_FAILURE_MSG = r".*could not bind on any address out of \{host}.*"
+
 
 @pytest.fixture
 def add_configuration(
@@ -53,15 +59,27 @@ def add_configuration(
 
 
 @pytest.fixture
-def wait_for_api_start(test_configuration: dict) -> None:
+def wait_for_api_start(test_configuration: dict, request: pytest.FixtureRequest) -> None:
     """Monitor the API log file to detect whether it has been started or not.
 
     Args:
         test_configuration (dict): Configuration data.
+        request (pytest.FixtureRequest): Used to look up 'test_metadata' only for the tests that
+            actually parametrize it. Most of this fixture's callers never set 'test_metadata' at
+            all, so declaring it as a hard fixture parameter breaks fixture resolution for every
+            one of them ('fixture test_metadata not found'); only test_host_port.py currently
+            parametrizes it, to signal 'expected_exception' -- see below.
 
     Raises:
-        RuntimeError: When the log was not found.
+        RuntimeError: When neither the expected outcome (a successful start, or -- for a case
+            expecting one -- the matching startup failure) was found in the log.
     """
+    test_metadata = (
+        request.getfixturevalue("test_metadata")
+        if "test_metadata" in request.fixturenames
+        else None
+    )
+
     # Set the default values
     logs_format = "plain"
     host = ["0.0.0.0", "::"]
@@ -97,6 +115,26 @@ def wait_for_api_start(test_configuration: dict) -> None:
         if logs_format == "json"
         else WAZUH_API_LOG_FILE_PATH
     )
+
+    expects_start_failure = (
+        test_metadata is not None and test_metadata.get("expected_exception") is not None
+    )
+    if expects_start_failure:
+        # The configured host(s) cannot be bound at all (e.g. an address not assigned to any
+        # interface here), so apid never gets far enough to log its usual startup message --
+        # confirm it failed for that specific, expected reason rather than just accepting any
+        # timeout as if it proved the same thing.
+        monitor_bind_failure = file_monitor.FileMonitor(file_to_monitor)
+        monitor_bind_failure.start(
+            callback=generate_callback(API_BIND_FAILURE_MSG, {"host": str(host)})
+        )
+        if monitor_bind_failure.callback_result is None:
+            raise RuntimeError(
+                "The API was expected to fail to start because its configured host(s) "
+                f"({host}) cannot be bound, but no matching error was logged."
+            )
+        return
+
     monitor_start_message = file_monitor.FileMonitor(file_to_monitor)
     monitor_start_message.start(
         callback=generate_callback(
