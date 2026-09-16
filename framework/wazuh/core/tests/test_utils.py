@@ -1891,8 +1891,8 @@ def test_filter_array_by_query_typed_fields_bool_rejects_unrecognized_literal():
      ['a']),
 ])
 def test_filter_array_by_query_contains_non_str(q, array, expected_ids):
-    """Test that `~` no longer raises TypeError on a field whose value is a real bool or
-    datetime object -- it now casts any non-str value to str, the same as it already did for int."""
+    """Test that `~` renders a bool or datetime value as text before the substring match, the way
+    it already does for an int; a dict or a list keeps its own membership semantics."""
     result = utils.filter_array_by_query(q, array)
 
     assert [item['id'] for item in result] == expected_ids
